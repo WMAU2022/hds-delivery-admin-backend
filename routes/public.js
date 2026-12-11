@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../lib/db-auto');
 const suburbsStore = require('../lib/suburbs-sync-store');
+const { alertDeliveryGap } = require('../lib/delivery-gap-alert');
 
 /**
  * GET /api/serviceable/service-days?postcode=2000&weeksToShow=4
@@ -544,6 +545,11 @@ router.get('/delivery-options', async (req, res) => {
 
     // Return error if suburb not found or doesn't belong to postcode
     if (!suburbRecord) {
+      alertDeliveryGap({
+        postcode,
+        suburb,
+        reason: 'suburb/postcode combination not found in suburbs table',
+      }).catch(() => {});
       return res.status(200).json({
         success: false,
         serviceable: false,
@@ -568,6 +574,11 @@ router.get('/delivery-options', async (req, res) => {
     }
 
     if (!suburbRecord.region_id) {
+      alertDeliveryGap({
+        postcode,
+        suburb: suburbRecord.name,
+        reason: 'suburb is not assigned to a delivery region',
+      }).catch(() => {});
       return res.status(400).json({
         success: false,
         error: `${suburbRecord.name} (${postcode}) is not assigned to a delivery region`,
@@ -622,6 +633,12 @@ router.get('/delivery-options', async (req, res) => {
 
     // If no schedules found and no database error, location is not serviceable
     if (schedules.length === 0 && !dbError) {
+      alertDeliveryGap({
+        postcode,
+        suburb: suburbRecord.name,
+        region: region.name,
+        reason: 'region has no enabled delivery schedules',
+      }).catch(() => {});
       return res.status(404).json({
         success: false,
         error: `Location ${suburb.name} (${postcode}) is not available for delivery. No schedules configured.`,
@@ -822,6 +839,12 @@ router.get('/delivery-options', async (req, res) => {
 
     if (options.length === 0) {
       console.log(`⚠️  No delivery dates calculated. Schedules found: ${schedules.length}, Options generated: ${options.length}`);
+      alertDeliveryGap({
+        postcode,
+        suburb: suburbRecord.name,
+        region: region.name,
+        reason: `schedules exist (${schedules.length}) but produced zero valid delivery dates (likely all blacked out)`,
+      }).catch(() => {});
       return res.status(400).json({
         success: false,
         error: 'No available delivery dates found',
