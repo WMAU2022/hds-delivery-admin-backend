@@ -39,6 +39,23 @@ Server runs on `http://localhost:3001`
 
 ---
 
+## Security
+
+| Route | Access |
+|---|---|
+| `/api/public/*` | Open (read-only, used by the Shopify checkout and theme). Rate limited. |
+| `/webhooks/shopify/*` | Requires a valid `X-Shopify-Hmac-SHA256` signature (`SHOPIFY_WEBHOOK_SECRET`) |
+| `/webhooks/loop/*` | Requires a valid Loop signature (`LOOP_WEBHOOK_SECRET`) |
+| All other `/api/*` routes | Require `Authorization: Bearer <admin session token>` or `X-API-Key: <HDS_INTEGRATION_KEY>` |
+
+The admin session token is issued by the admin frontend's login and signed with
+`AUTH_SECRET`; set the **same** `AUTH_SECRET` on the frontend and backend
+services. Browser access to the admin API is limited to the origins in
+`ADMIN_ALLOWED_ORIGINS`. Without these variables the admin API and webhooks
+refuse requests (fail closed). See `.env.example` for every variable.
+
+Never commit `.env` files: secrets live in Railway Variables.
+
 ## API Endpoints
 
 ### Regions

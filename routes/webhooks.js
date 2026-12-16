@@ -14,16 +14,52 @@ function formatDeliveryTime(deliveryTime) {
   return deliveryTime; // Fallback to original if not recognized
 }
 
-// Shopify webhook signature verification
-function verifyShopifyWebhook(req, secret) {
-  const hmac = req.get('X-Shopify-Hmac-SHA256');
-  const body = req.rawBody || '';
-  const hash = crypto
-    .createHmac('sha256', secret)
-    .update(body, 'utf8')
-    .digest('base64');
+// Constant-time comparison of an HMAC digest against the header value
+function digestMatches(digest, headerValue) {
+  if (!headerValue) return false;
+  const a = Buffer.from(digest);
+  const b = Buffer.from(String(headerValue));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
-  return hash === hmac;
+// Shopify webhook signature verification: HMAC-SHA256 of the raw body, base64.
+// Fails closed when SHOPIFY_WEBHOOK_SECRET is not set.
+function verifyShopifyWebhook(req) {
+  const secret = process.env.SHOPIFY_WEBHOOK_SECRET;
+  if (!secret) {
+    console.error('🔒 SHOPIFY_WEBHOOK_SECRET is not set: rejecting Shopify webhook');
+    return false;
+  }
+  const digest = crypto
+    .createHmac('sha256', secret)
+    .update(req.rawBody || Buffer.alloc(0))
+    .digest('base64');
+  return digestMatches(digest, req.get('X-Shopify-Hmac-SHA256'));
+}
+
+// Loop webhook signature verification. Same scheme and variables as the
+// hds-order-loop-enrichment service: HMAC-SHA256 of the raw body with
+// LOOP_WEBHOOK_SECRET, in header LOOP_WEBHOOK_HEADER (default X-Loop-Hmac-Sha256,
+// X-Loop-Signature also accepted), encoded base64 or LOOP_WEBHOOK_DIGEST=hex.
+// Fails closed. LOOP_WEBHOOK_VERIFY=false switches the check off (not recommended).
+function verifyLoopWebhook(req) {
+  if (String(process.env.LOOP_WEBHOOK_VERIFY || 'true').toLowerCase() === 'false') {
+    console.warn('⚠️  LOOP_WEBHOOK_VERIFY=false: accepting unsigned Loop webhook');
+    return true;
+  }
+  const secret = process.env.LOOP_WEBHOOK_SECRET;
+  if (!secret) {
+    console.error('🔒 LOOP_WEBHOOK_SECRET is not set: rejecting Loop webhook');
+    return false;
+  }
+  const header =
+    req.get(process.env.LOOP_WEBHOOK_HEADER || 'X-Loop-Hmac-Sha256') || req.get('X-Loop-Signature');
+  const encoding = process.env.LOOP_WEBHOOK_DIGEST === 'hex' ? 'hex' : 'base64';
+  const digest = crypto
+    .createHmac('sha256', secret)
+    .update(req.rawBody || Buffer.alloc(0))
+    .digest(encoding);
+  return digestMatches(digest, header);
 }
 
 // Parse HDS delivery data from order note/attributes
@@ -399,9 +435,8 @@ async function updateOrderNoteAttributes(orderId, hdsData) {
 // Main webhook handler for orders/create
 router.post('/shopify/orders/create', async (req, res) => {
   try {
-    // Verify webhook signature
-    const webhookSecret = process.env.SHOPIFY_WEBHOOK_SECRET;
-    if (webhookSecret && !verifyShopifyWebhook(req, webhookSecret)) {
+    // Verify webhook signature (always required)
+    if (!verifyShopifyWebhook(req)) {
       console.warn('⚠️ Invalid webhook signature');
       return res.status(401).json({ error: 'Invalid signature' });
     }
@@ -464,7 +499,7 @@ router.post('/shopify/orders/create', async (req, res) => {
     res.status(200).json({ success: true, orderId, message: 'Order queued for background enrichment' });
   } catch (err) {
     console.error('Error processing webhook:', err);
-    res.status(200).json({ success: false, error: err.message });
+    res.status(200).json({ success: false, error: 'Processing failed' });
   }
 });
 
@@ -476,6 +511,11 @@ router.post('/shopify/orders/create', async (req, res) => {
 router.post('/loop/order-created', async (req, res) => {
   const pool = require('../lib/db-auto');
   const { calculateNextDeliveryDate } = require('../lib/offset-calculator');
+
+  if (!verifyLoopWebhook(req)) {
+    console.warn('⚠️ Invalid Loop webhook signature');
+    return res.status(401).json({ error: 'Invalid signature' });
+  }
 
   // Acknowledge immediately (Loop expects 200 quickly)
   res.status(200).json({ processed: true });

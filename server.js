@@ -1,6 +1,5 @@
 require('dotenv').config();
 const express = require('express');
-const cors = require('cors');
 const bodyParser = require('body-parser');
 const pool = require('./lib/db');
 const hdsSync = require('./jobs/hds-sync');
@@ -22,99 +21,79 @@ const blackoutRouter = require('./routes/blackout');
 const publicRouter = require('./routes/public');
 const webhooksRouter = require('./routes/webhooks');
 const enrichmentsRouter = require('./routes/enrichments');
-const debugRouter = require('./routes/debug');
-const envDebugRouter = require('./routes/env-debug');
-const connectionTestRouter = require('./routes/connection-test');
-const authRouter = require('./routes/auth');
+const helmet = require('helmet');
+const { rateLimit } = require('express-rate-limit');
+const { requireAuth, adminCors, publicCors, hideServerErrors } = require('./lib/security');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Middleware
-// CORS enabled for API routes (except auth which uses redirects)
-app.use((req, res, next) => {
-  // Allow CORS for API routes except auth
-  if (!req.path.startsWith('/api/auth')) {
-    res.header('Access-Control-Allow-Origin', '*');
-  }
-  next();
+// Railway terminates TLS in front of the app: trust one proxy hop so rate
+// limiting sees the real client IP.
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// Security headers (API only serves JSON, so the strictest CSP applies)
+app.use(helmet({
+  contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
+  crossOriginResourcePolicy: { policy: 'cross-origin' }, // checkout and theme fetch /api/public
+}));
+
+app.use(hideServerErrors);
+
+// Rate limits (per client IP)
+const limiter = (windowMs, limit) => rateLimit({
+  windowMs,
+  limit,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later' },
 });
 
-// Explicit CORS headers for checkout integration
-// Skip CORS middleware for auth routes (they need redirects)
-app.use((req, res, next) => {
-  if (req.path.startsWith('/api/auth')) return next();
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.sendStatus(200);
-  next();
-});
-
-// Parse JSON with raw body capture for webhook signature verification
+// Parse JSON (limited size) and keep the raw bytes for webhook signature verification
 app.use(bodyParser.json({
-  verify: (req, res, buf, encoding) => {
-    req.rawBody = buf.toString(encoding || 'utf8');
+  limit: '1mb',
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
   }
 }));
-app.use(bodyParser.urlencoded({ extended: true }));
+app.use(bodyParser.urlencoded({ extended: false, limit: '100kb' }));
 
-// Cookie middleware for OAuth state
-const cookieParser = require('cookie-parser');
-app.use(cookieParser());
-
-// Health check
-// Always 200 while the server is up; `database` shows whether Postgres answers
+// Health check: always 200 while the server is up; no internal error details
 app.get('/health', async (req, res) => {
   let database = 'connected';
   try {
     await pool.query('SELECT 1');
   } catch (err) {
-    database = `error: ${err.message}`;
+    console.error('Health check DB error:', err.message);
+    database = 'unavailable';
   }
   res.json({ status: 'ok', database, timestamp: new Date().toISOString() });
 });
 
-// Debug routes
-app.use('/debug', debugRouter);
-app.use('/env-debug', envDebugRouter);
-app.use('/connection-test', connectionTestRouter);
+// Public read-only API for the Shopify checkout and theme: open CORS, no auth
+app.use('/api/public', limiter(60 * 1000, 120), publicCors, publicRouter);
 
-// NOTE: All /api/public/delivery-options requests are now handled by publicRouter below.
-// Removed hardcoded endpoint to use dynamic suburbs-sync-store and delivery_schedules from database.
+// Webhooks: no CORS, no session; every request must carry a valid signature
+app.use('/webhooks', limiter(60 * 1000, 300), webhooksRouter);
 
-// GET /api/schedules is now handled by schedulesCrudRouter above
+// Admin API: restricted CORS + valid admin session or integration API key
+const admin = [limiter(60 * 1000, 300), adminCors(), requireAuth];
+app.use('/api/schedules', ...admin, schedulesCrudRouter);
+app.use('/api/regions', ...admin, regionsRouter);
+app.use('/api/suburbs', ...admin, suburbsRouter);
+app.use('/api/subscriptions', ...admin, subscriptionsRouter);
+app.use('/api/sync', ...admin, syncRouter);
+app.use('/api/blackout-dates', ...admin, blackoutRouter);
+app.use('/api/enrichments', ...admin, enrichmentsRouter);
 
-// Auth routes (Shopify OAuth) - MUST be before CORS restrictions
-app.use('/api/auth', authRouter);
-
-// Use real CRUD routes for schedules (in-memory store only)
-app.use('/api/schedules', schedulesCrudRouter);
-
-// Webhooks (Shopify + Loop integration - no auth required, signature verified)
-app.use('/webhooks', webhooksRouter);
-
-// API Routes
-app.use('/api/regions', regionsRouter);
-app.use('/api/suburbs', suburbsRouter);
-app.use('/api/subscriptions', subscriptionsRouter);
-// NOTE: schedulesRouter removed - it requires PostgreSQL which is not available
-// All schedule operations use in-memory store via schedulesCrudRouter above
-app.use('/api/sync', syncRouter);
-app.use('/api/blackout-dates', blackoutRouter);
-
-// Public API Routes (for checkout)
-app.use('/api/public', publicRouter);
-
-// Enrichment API Routes
-app.use('/api/enrichments', enrichmentsRouter);
-
-// Error handling
+// Error handling: log details, return a generic message for server errors
 app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
   console.error('Error:', err.message);
-  res.status(err.status || 500).json({
-    error: err.message,
-    status: err.status || 500,
+  res.status(status).json({
+    error: status >= 500 ? 'Internal server error' : (err.expose ? err.message : 'Bad request'),
+    status,
   });
 });
 
