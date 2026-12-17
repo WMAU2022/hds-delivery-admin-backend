@@ -641,7 +641,7 @@ router.get('/delivery-options', async (req, res) => {
       }).catch(() => {});
       return res.status(404).json({
         success: false,
-        error: `Location ${suburb.name} (${postcode}) is not available for delivery. No schedules configured.`,
+        error: `Location ${suburbRecord.name} (${postcode}) is not available for delivery. No schedules configured.`,
         serviceable: false,
       });
     }
@@ -781,7 +781,7 @@ router.get('/delivery-options', async (req, res) => {
           const deliveryDateStr = `${deliveryDate.getFullYear()}-${String(deliveryDate.getMonth()+1).padStart(2,'0')}-${String(deliveryDate.getDate()).padStart(2,'0')}`;
 
           // Skip if date is blackout
-          const isBlackout = await checkBlackoutDate(suburb.region_id, deliveryDate);
+          const isBlackout = await checkBlackoutDate(suburbRecord.region_id, deliveryDateStr);
           if (isBlackout) continue;
 
           // Calculate pack date from delivery date
@@ -976,11 +976,15 @@ function calculateNextDeliveryDate(today, cutoffDay, packDay, deliveryDay, cutof
 /**
  * Check if a date is blackout for the region (checks date ranges)
  * Gracefully handles missing columns in older database schemas
+ *
+ * `dateStr` must be the yyyy-mm-dd Sydney-local calendar date (e.g. the same
+ * string already built from getFullYear/getMonth/getDate elsewhere in this
+ * file). Reformatting a Date via toISOString() here previously shifted it to
+ * UTC, moving Sydney midnight back to the previous day and letting the first
+ * day of every blackout range slip through unfiltered.
  */
-async function checkBlackoutDate(regionId, date) {
+async function checkBlackoutDate(regionId, dateStr) {
   try {
-    const dateStr = date.toISOString().split('T')[0];
-    
     // First, check if the table even exists and has the right columns
     // Try the new schema (start_date, end_date)
     try {
