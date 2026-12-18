@@ -70,18 +70,18 @@ router.get('/:id', async (req, res) => {
 // Create blackout date
 router.post('/', async (req, res) => {
   try {
-    const { start_date, end_date, reason } = req.body;
-    
+    const { start_date, end_date, reason, region_id } = req.body;
+
     if (!start_date || !end_date) {
       return res.status(400).json({
         success: false,
         error: 'start_date and end_date are required',
       });
     }
-    
+
     const result = await pool.query(
-      'INSERT INTO blackout_dates (start_date, end_date, reason, enabled) VALUES ($1, $2, $3, $4) RETURNING *',
-      [start_date, end_date, reason || null, true]
+      'INSERT INTO blackout_dates (start_date, end_date, reason, enabled, region_id) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [start_date, end_date, reason || null, true, region_id || null]
     );
     
     res.status(201).json({
@@ -101,11 +101,11 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { start_date, end_date, reason, enabled } = req.body;
-    
+    const { start_date, end_date, reason, enabled, region_id } = req.body;
+
     const result = await pool.query(
-      'UPDATE blackout_dates SET start_date = COALESCE($1, start_date), end_date = COALESCE($2, end_date), reason = COALESCE($3, reason), enabled = COALESCE($4, enabled), updated_at = CURRENT_TIMESTAMP WHERE id = $5 RETURNING *',
-      [start_date || null, end_date || null, reason || null, enabled !== undefined ? enabled : null, id]
+      'UPDATE blackout_dates SET start_date = COALESCE($1, start_date), end_date = COALESCE($2, end_date), reason = COALESCE($3, reason), enabled = COALESCE($4, enabled), region_id = COALESCE($5, region_id), updated_at = CURRENT_TIMESTAMP WHERE id = $6 RETURNING *',
+      [start_date || null, end_date || null, reason || null, enabled !== undefined ? enabled : null, region_id || null, id]
     );
     
     if (result.rows.length === 0) {
